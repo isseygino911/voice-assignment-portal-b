@@ -1,0 +1,23 @@
+{
+  "name": "voices-server",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "node --env-file=.env --watch src/index.js",
+    "start": "node --env-file=.env src/index.js",
+    "migrate": "node --env-file=.env scripts/migrate.js",
+    "seed": "node --env-file=.env scripts/seed-dev.js",
+    "test": "NODE_ENV=test node --env-file=.env --test --test-concurrency=1 shared/tests/*.test.js tests/*.test.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1198.0",
+    "@aws-sdk/s3-request-presigner": "^3.1198.0",
+    "express": "^5.3.0",
+    "mysql2": "^3.27.0",
+    "nodemailer": "^10.6.11",
+    "prosemirror-transform": "^1.14.0",
+    "shared": "file:./shared"
+  }
+}

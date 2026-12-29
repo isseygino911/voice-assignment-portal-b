@@ -1,0 +1,13 @@
+{
+  "name": "shared",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": { "./*": "./*" },
+  "scripts": { "test": "node --test tests/*.test.js" },
+  "dependencies": {
+    "prosemirror-model": "^1.26.0",
+    "prosemirror-state": "^1.4.4",
+    "prosemirror-transform": "^1.14.0"
+  }
+}

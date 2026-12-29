@@ -1,0 +1,316 @@
+import { randomUUID } from 'node:crypto';
+import { findCorrections, statesBetween } from 'shared/corrections.js';
+import { diffVersions, groupVersions, restoreVersion } from 'shared/history.js';
+import { cleanCopy, onlySuggests, reviewRounds } from 'shared/review.js';
+import { authorOf, emptyDoc, isSuggestion, schema, versionOf } from 'shared/schema.js';
+import { listSuggestions, resolveSuggestions } from 'shared/suggestions.js';
+import { Step, Transform } from 'prosemirror-transform';
+import { pool, withTransaction } from '../db.js';
+import { HttpError } from '../lib/http.js';
+import { mayOpen, ownersFor } from './access.js';
+import { record } from './activity.js';
+import * as live from './live.js';
+
+const SNAPSHOT_EVERY = 200;
+
+// Newest change first.
+// shortcut: reads every document to count its suggestions, keep a count in the table if the list ever gets slow
+const listDocuments = async (viewer) => {
+  const [condition, values] = ownersFor(viewer, 'd.created_by');
+  const [rows] = await pool.query(
+    `SELECT d.id, d.title, d.content, u.name AS owner, COALESCE(s.created_at, d.created_at) AS updatedAt
+     FROM documents d JOIN users u ON u.id = d.created_by LEFT JOIN document_steps s ON s.document_id = d.id AND s.version = d.version
+     WHERE ${condition}`,
+    values,
+  );
+  return rows
+    .map(({ content, ...row }) => ({ ...row, suggestions: listSuggestions(schema.nodeFromJSON(content)).length }))
+    .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id);
+};
+
+const insertDocument = async (connection, { title, userId, content }) => {
+  const json = JSON.stringify(content);
+  const [{ insertId: id }] = await connection.query('INSERT INTO documents (title, content, created_by) VALUES (?, ?, ?)', [title, json, userId]);
+  await connection.query('INSERT INTO document_versions (document_id, version, content) VALUES (?, 0, ?)', [id, json]);
+  return { id, title };
+};
+
+const parseStep = (json) => Step.fromJSON(schema, json);
+
+const createDocument = ({ title, userId, content = emptyDoc().toJSON() }) =>
+  withTransaction(async (connection) => {
+    const created = await insertDocument(connection, { title, userId, content });
+    await record(connection, { userId, action: 'document.created', aboutId: userId, documentId: created.id });
+    return created;
+  });
+
+const findDocument = async (connection, id, lock = '') => {
+  const [[row]] = await connection.query(`SELECT id, title, version, content, created_by AS createdBy FROM documents WHERE id = ? ${lock}`, [id]);
+  if (!row) throw new HttpError(404, 'Document not found');
+  return row;
+};
+
+// Someone who may not open it is told it does not exist. Returns whose document it is.
+const ownerFor = async (id, viewer) => {
+  const { createdBy } = await findDocument(pool, id);
+  if (!(await mayOpen(viewer, createdBy))) throw new HttpError(404, 'Document not found');
+  return createdBy;
+};
+
+// The student whose work it is decides, and everyone else only suggests. What teachers and admins create is theirs.
+const mayEdit = ({ id }, { createdBy }) => id === createdBy;
+
+const getDocument = async (id, userId) => {
+  const document = await findDocument(pool, id);
+  // Everyone who can open it now, and everyone whose work is in it.
+  const [people] = await pool.query(
+    `SELECT id, name, role FROM users
+     WHERE id = ? OR (status = 'approved' AND (role = 'admin' OR (role = 'teacher' AND id IN (SELECT teacher_id FROM teacher_students WHERE student_id = ?))))
+       OR id IN (SELECT user_id FROM document_steps WHERE document_id = ?) OR id IN (SELECT author_id FROM suggestions WHERE document_id = ?)`,
+    [document.createdBy, document.createdBy, id, id],
+  );
+  const [[source = null]] = await pool.query('SELECT id, name, left_out AS leftOut FROM files WHERE document_id = ?', [id]);
+  return { ...document, people, source, canEdit: people.some((person) => person.id === userId && mayEdit(person, document)) };
+};
+
+const readSteps = async (connection, id, after, upTo = 2 ** 32 - 1) => {
+  const [rows] = await connection.query(
+    'SELECT version, user_id AS userId, client_id AS clientId, step, action, created_at AS createdAt FROM document_steps WHERE document_id = ? AND version > ? AND version <= ? ORDER BY version',
+    [id, after, upTo],
+  );
+  return rows;
+};
+
+const stepsSince = async (id, since) => {
+  await findDocument(pool, id);
+  return readSteps(pool, id, since);
+};
+
+// Rejects suggestions signed with someone else's id.
+const recordSuggestions = async (connection, documentId, doc, userId) => {
+  const ids = new Set();
+  doc.descendants((node) => {
+    for (const mark of node.marks.filter(isSuggestion)) ids.add(mark.attrs.id);
+  });
+  if (!ids.size) return;
+  const [known] = await connection.query('SELECT id FROM suggestions WHERE document_id = ? AND id IN (?)', [documentId, [...ids]]);
+  for (const { id } of known) ids.delete(id);
+  if (!ids.size) return;
+  if ([...ids].some((id) => authorOf(id) !== userId)) throw new HttpError(422, 'Suggestion belongs to someone else');
+  // The document row is locked, so two people sharing at once get different numbers.
+  const [earlier] = await connection.query('SELECT id, version FROM suggestions WHERE document_id = ?', [documentId]);
+  const versions = new Map(earlier.map((row) => [versionOf(row.id), row.version]));
+  const rows = [...ids].map((id) => {
+    if (!versions.has(versionOf(id))) versions.set(versionOf(id), Math.max(0, ...versions.values()) + 1);
+    return [documentId, id, userId, versions.get(versionOf(id))];
+  });
+  await connection.query('INSERT INTO suggestions (document_id, id, author_id, version) VALUES ?', [rows]);
+};
+
+// The only place a document changes. Runs edit(doc, connection) on the locked current document and logs its steps, then
+// `corrections`: steps the server adds itself, which the sender's own editor does not know about yet.
+// `decides` marks what only someone who may edit can do, even where it leaves the text as it was.
+const commit = async (id, { userId, clientId, decides = false, edit }) => {
+  const version = await withTransaction(async (connection) => {
+    const row = await findDocument(connection, id, 'FOR UPDATE');
+    const canEdit = mayEdit({ id: userId }, row);
+    if (decides && !canEdit) throw new HttpError(403, 'Only the student can do this');
+    const before = schema.nodeFromJSON(row.content);
+    const { doc: edited, steps, corrections = [], action = null } = await edit(before, connection, row);
+    if (!steps.length) return row.version;
+    try {
+      edited.check();
+    } catch (err) {
+      throw new HttpError(422, `Invalid edit: ${err.message}`);
+    }
+    await recordSuggestions(connection, id, edited, userId);
+    const doc = corrections.reduce((current, step) => step.apply(current).doc, edited);
+    if (!canEdit && !onlySuggests(before, doc, [...steps, ...corrections], userId)) throw new HttpError(403, 'You can only suggest changes to this document');
+    const logged = [...steps.map((step) => [step, clientId]), ...corrections.map((step) => [step, `${clientId}/corrected`])];
+    const now = new Date();
+    const next = row.version + logged.length;
+    const content = JSON.stringify(doc);
+    await connection.query('INSERT INTO document_steps (document_id, version, user_id, client_id, step, action, created_at) VALUES ?', [
+      logged.map(([step, client], i) => [id, row.version + i + 1, userId, client, JSON.stringify(step), action && JSON.stringify(action), now]),
+    ]);
+    await connection.query('UPDATE documents SET version = ?, content = ? WHERE id = ?', [next, content, id]);
+    if (Math.floor(next / SNAPSHOT_EVERY) > Math.floor(row.version / SNAPSHOT_EVERY)) {
+      await connection.query('INSERT INTO document_versions (document_id, version, content) VALUES (?, ?, ?)', [id, next, content]);
+    }
+    return next;
+  });
+  live.send(id, 'version', { version });
+  return { version };
+};
+
+const hasWholePositions = (step) =>
+  ['from', 'to', 'pos', 'gapFrom', 'gapTo', 'insert'].every((key) => step[key] === undefined || Number.isInteger(step[key])) &&
+  (!Array.isArray(step.steps) || step.steps.every(hasWholePositions));
+
+// The document as it stood before each past request, newest snapshot first.
+// shortcut: reads the whole log for a suggestion it never finds, limit the search if that ever holds up saving
+const pastStates = async function* (connection, id, version) {
+  const [snapshots] = await connection.query('SELECT version, content FROM document_versions WHERE document_id = ? AND version < ? ORDER BY version DESC', [id, version]);
+  let upTo = version;
+  for (const snapshot of snapshots) {
+    const rows = await readSteps(connection, id, Math.max(0, snapshot.version - 1), upTo);
+    const previous = snapshot.version ? rows.shift() : null;
+    yield* statesBetween(schema.nodeFromJSON(snapshot.content), rows, parseStep, previous);
+    upTo = snapshot.version;
+  }
+};
+
+const appendSteps = (id, { userId, clientId, version, steps }) =>
+  commit(id, {
+    userId,
+    clientId,
+    edit: async (before, connection, row) => {
+      if (row.version !== version) throw new HttpError(409, 'Document has moved on', { version: row.version });
+      let doc = before;
+      const parsed = steps.map((json) => {
+        try {
+          if (!hasWholePositions(json)) throw new Error('positions must be whole numbers');
+          const step = parseStep(json);
+          const result = step.apply(doc);
+          if (result.failed) throw new Error(result.failed);
+          doc = result.doc;
+          return step;
+        } catch (err) {
+          throw new HttpError(422, `Invalid edit: ${err.message}`);
+        }
+      });
+      return { doc, steps: parsed, corrections: await findCorrections(before, doc, parsed, userId, pastStates(connection, id, row.version)) };
+    },
+  });
+
+// Runs here, on the current document, so two people resolving the same suggestion cannot undo each other.
+const resolve = (id, { userId, clientId, ids, accept }) =>
+  commit(id, {
+    userId,
+    clientId: `${clientId}/resolve`,
+    decides: accept,
+    edit: async (before, connection) => {
+      const wanted = ids === 'all' ? null : new Set(ids);
+      const resolved = new Set();
+      const matches = (suggestionId) => {
+        const match = !wanted || wanted.has(suggestionId);
+        if (match) resolved.add(suggestionId);
+        return match;
+      };
+      const { doc, steps } = resolveSuggestions(new Transform(before), matches, accept);
+      if (!steps.length) throw new HttpError(409, 'This suggestion was already resolved');
+      for (const { id: suggestionId, inserted, deleted, formats } of listSuggestions(before).filter((item) => resolved.has(item.id))) {
+        await connection.query('UPDATE suggestions SET accepted = ?, resolved_by = ?, resolved_at = NOW(3), summary = ? WHERE document_id = ? AND id = ?', [
+          accept,
+          userId,
+          JSON.stringify({ inserted, deleted, formats }),
+          id,
+          suggestionId,
+        ]);
+      }
+      return { doc, steps, action: { type: accept ? 'accept' : 'reject', ids: [...resolved] } };
+    },
+  });
+
+// Which version each suggestion was shared in, and how it ended. An undo can bring a settled one back, so some of those
+// may be pending again.
+const suggestionRecords = async (id) => {
+  await findDocument(pool, id);
+  const [rows] = await pool.query(
+    `SELECT id, author_id AS author, version, shared_at AS sharedAt, accepted, resolved_by AS resolvedBy, resolved_at AS resolvedAt, summary
+     FROM suggestions WHERE document_id = ? ORDER BY resolved_at DESC, version DESC`,
+    [id],
+  );
+  return rows.map(({ summary, accepted, ...row }) => ({ ...row, ...summary, accepted: accepted === null ? null : Boolean(accepted) }));
+};
+
+const documentAt = async (connection, id, version) => {
+  const row = await findDocument(connection, id);
+  if (version > row.version) throw new HttpError(404, 'Version not found');
+  const [[saved]] = await connection.query(
+    'SELECT version, content FROM document_versions WHERE document_id = ? AND version <= ? ORDER BY version DESC LIMIT 1',
+    [id, version],
+  );
+  const steps = await readSteps(connection, id, saved.version, version);
+  return steps.reduce((doc, row) => parseStep(row.step).apply(doc).doc, schema.nodeFromJSON(saved.content));
+};
+
+const readLog = async (id) => {
+  const [rows] = await pool.query(
+    'SELECT version, user_id AS userId, action, created_at AS createdAt FROM document_steps WHERE document_id = ? ORDER BY version',
+    [id],
+  );
+  return rows;
+};
+
+const listVersions = async (id) => {
+  await findDocument(pool, id);
+  const rows = await readLog(id);
+  const [named] = await pool.query('SELECT version, name FROM document_versions WHERE document_id = ? AND name IS NOT NULL', [id]);
+  return groupVersions(rows, new Map(named.map((row) => [row.version, row.name])));
+};
+
+const diff = async (id, from, to) => {
+  if (from > to) throw new HttpError(400, 'Invalid versions');
+  await documentAt(pool, id, to);
+  return diffVersions(await documentAt(pool, id, from), await readSteps(pool, id, from, to));
+};
+
+const nameVersion = (id, version, name, userId) =>
+  withTransaction(async (connection) => {
+    const { createdBy } = await findDocument(connection, id);
+    const doc = await documentAt(connection, id, version);
+    await connection.query('INSERT INTO document_versions (document_id, version, content, name) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name)', [
+      id,
+      version,
+      JSON.stringify(doc),
+      name,
+    ]);
+    await record(connection, { userId, action: 'document.version_named', aboutId: createdBy, documentId: id, details: { version, name } });
+  });
+
+// Puts the old text back as a new edit on top.
+const restore = (id, version, userId) =>
+  commit(id, {
+    userId,
+    clientId: 'restore',
+    decides: true,
+    edit: async (before, connection) => {
+      const target = await documentAt(connection, id, version);
+      const tr = restoreVersion(new Transform(before), target, await readSteps(connection, id, version));
+      return { doc: tr.doc, steps: tr.steps, action: { type: 'restore', version, batch: randomUUID() } };
+    },
+  });
+
+// Every change a teacher or admin suggested, and every change then accepted, as plain text to read. Newest first.
+// shortcut: rebuilds and sends every copy at once, load them one by one if a document ever collects hundreds
+const cleanCopies = async (id) => {
+  const document = await getDocument(id);
+  const reviewers = new Set(document.people.filter((person) => !mayEdit(person, document)).map((person) => person.id));
+  const rows = await readLog(id);
+  const copies = [];
+  for (const round of reviewRounds(rows, (userId) => reviewers.has(userId))) {
+    const doc = await documentAt(pool, id, round.version);
+    const author = round.kind === 'suggested' ? round.userId : null;
+    // They took everything back, so there is nothing of theirs to show.
+    if (author && !listSuggestions(doc).some((item) => item.author === author)) continue;
+    copies.unshift({ ...round, paragraphs: diffVersions(cleanCopy(doc, author), []) });
+  }
+  const latest = await documentAt(pool, id, document.version);
+  return { current: diffVersions(cleanCopy(latest), []), copies };
+};
+
+const copy = async (id, version, userId) => {
+  const { title, createdBy } = await findDocument(pool, id);
+  const content = (await documentAt(pool, id, version)).toJSON();
+  return withTransaction(async (connection) => {
+    const created = await insertDocument(connection, { title: `Copy of ${title}`.slice(0, 200), userId, content });
+    // About the student whose work was copied, so their teachers see it.
+    await record(connection, { userId, action: 'document.copied', aboutId: createdBy, documentId: id, details: { copyId: created.id } });
+    // Pending suggestions come along, and still belong to whoever made them.
+    await connection.query('INSERT INTO suggestions (document_id, id, author_id, version, shared_at) SELECT ?, id, author_id, version, shared_at FROM suggestions WHERE document_id = ?', [created.id, id]);
+    return created;
+  });
+};
+
+export { listDocuments, insertDocument, createDocument, ownerFor, getDocument, stepsSince, appendSteps, resolve, suggestionRecords, listVersions, diff, nameVersion, restore, copy, cleanCopies };

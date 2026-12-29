@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+import { schema } from 'shared/schema.js';
+import { listSuggestions } from 'shared/suggestions.js';
+import { p, setupSuite } from './helpers.js';
+
+const ctx = setupSuite();
+
+const atEnd = (text) => (tr) => tr.insertText(text, tr.doc.content.size - 1);
+const big = (tr) => tr.insertText(' big', 6);
+const bold = (tr) => tr.addMark(1, 6, schema.mark('bold'));
+const heading = (tr) => tr.setNodeAttribute(0, 'style', 'h2');
+const reviewers = () => [ctx.tara, ctx.alex];
+
+const snapshot = async (id) => {
+  const { version, doc } = await ctx.load(id);
+  return {
+    version,
+    content: doc.toJSON(),
+    steps: await ctx.rows('SELECT version FROM document_steps WHERE document_id = ?', [id]),
+    resolved: (await ctx.call(ctx.ada, 'GET', `/${id}/suggestions`)).body.suggestions,
+  };
+};
+
+const assertForbidden = async (id, send) => {
+  const before = await snapshot(id);
+  const res = await send();
+  assert.equal(res.status, 403, JSON.stringify(res.body));
+  assert.deepEqual(await snapshot(id), before);
+};
+
+const sendStep = async (user, id, step) => ctx.append(user, id, (await ctx.load(id)).version, [step]);
+
+describe('teachers and admins only suggest', () => {
+  for (const [label, build] of [
+    ['typing', atEnd('!')],
+    ['deleting', (tr) => tr.delete(6, 12)],
+    ['bold', bold],
+    ['a heading change', heading],
+  ]) {
+    test(`a direct edit (${label}) gets 403 and changes nothing`, async () => {
+      const id = await ctx.makeDoc('Hello world');
+      for (const user of reviewers()) await assertForbidden(id, () => ctx.tryEdit(user, id, build));
+    });
+  }
+
+  test("accepting any suggestion gets 403, their own included", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    const ids = await ctx.suggestionIds(id);
+    for (const user of reviewers()) await assertForbidden(id, () => ctx.resolve(user, id, ids, true));
+  });
+
+  test("rejecting someone else's suggestion gets 403", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.ada, id, big);
+    await ctx.suggest(ctx.alex, id, atEnd('!'));
+    for (const suggestion of await ctx.suggestionIds(id)) await assertForbidden(id, () => ctx.resolve(ctx.tara, id, [suggestion], false));
+  });
+
+  test("resolving 'all' with other people's suggestions pending gets 403", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    await ctx.suggest(ctx.ada, id, atEnd('!'));
+    for (const accept of [true, false]) await assertForbidden(id, () => ctx.resolve(ctx.tara, id, 'all', accept));
+  });
+
+  test('restoring a version gets 403', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.edit(ctx.ada, id, atEnd('!'));
+    for (const user of reviewers()) await assertForbidden(id, () => ctx.call(user, 'POST', `/${id}/history/0/restore`));
+  });
+
+  test("deleting a student's pending suggestion outright gets 403", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.ada, id, big);
+    await assertForbidden(id, () => ctx.tryEdit(ctx.tara, id, (tr) => tr.delete(6, 10)));
+  });
+
+  test("text forged under a student's suggestion id gets 403", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.ada, id, big);
+    const [adas] = await ctx.suggestionIds(id);
+    const text = { type: 'text', text: 'FORGED', marks: [{ type: 'insertion', attrs: { id: adas } }] };
+    await assertForbidden(id, () => sendStep(ctx.tara, id, { stepType: 'replace', from: 1, to: 1, slice: { content: [text] } }));
+  });
+
+  test("swapping a student's words for the same words gets 403, however it is dressed up", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    const swap = (from, to, ...content) => ({ stepType: 'replace', from, to, slice: { content } });
+    const own = [{ type: 'insertion', attrs: { id: `${ctx.tara}-abcdefgh` } }];
+    await assertForbidden(id, () => sendStep(ctx.tara, id, swap(1, 6, { type: 'text', text: 'Hello' })));
+    await assertForbidden(id, () => sendStep(ctx.tara, id, swap(0, 13, p('Hello world').toJSON())));
+    const { version } = await ctx.load(id);
+    const claim = { stepType: 'addMark', from: 1, to: 6, mark: own[0] };
+    await assertForbidden(id, () => ctx.append(ctx.tara, id, version, [claim, swap(6, 6, { type: 'text', text: 'Hello' })]));
+  });
+
+  test("a teacher cannot change the order of other people's suggestions", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.alex, id, bold);
+    await ctx.suggest(ctx.ada, id, bold);
+    const { version, doc } = await ctx.load(id);
+    const mark = doc.nodeAt(1).marks[0].toJSON();
+    const move = ['removeMark', 'addMark'].map((stepType) => ({ stepType, from: 1, to: 6, mark }));
+    await assertForbidden(id, () => ctx.append(ctx.tara, id, version, move));
+  });
+
+  test('a paragraph format wrongly put on text breaks neither accepting nor clean copies', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    const mark = { type: 'format', attrs: { id: `${ctx.tara}-abcdefgh`, change: { attrs: { style: 'h1' } } } };
+    assert.equal((await sendStep(ctx.tara, id, { stepType: 'addMark', from: 1, to: 6, mark })).status, 200);
+    assert.equal((await ctx.call(ctx.ada, 'GET', `/${id}/clean-copies`)).status, 200);
+    assert.equal((await ctx.resolve(ctx.ada, id, 'all', true)).status, 200);
+    await ctx.assertDoc(id, 'Hello world');
+  });
+
+  test('deleting their own suggestion gets 403 once the student has typed inside it, unless those words stay', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, (tr) => tr.insertText(' big brave', 6));
+    await ctx.edit(ctx.ada, id, (tr) => tr.insertText('X', 10));
+    await assertForbidden(id, () => sendStep(ctx.tara, id, { stepType: 'replace', from: 6, to: 17 }));
+    await ctx.suggest(ctx.tara, id, (tr) => tr.delete(6, 17));
+    assert.equal((await ctx.load(id)).doc.textContent, 'HelloX world');
+  });
+
+  for (const [label, build] of [
+    ['an insertion', big],
+    ['a deletion', (tr) => tr.delete(6, 12)],
+    ['a replacement', (tr) => tr.insertText('there', 7, 12)],
+    ['bold', bold],
+    ['a heading change', heading],
+    ['a paragraph split', (tr) => tr.split(6)],
+  ]) {
+    test(`they can suggest ${label}, then withdraw it`, async () => {
+      const id = await ctx.makeDoc('Hello world');
+      for (const user of reviewers()) {
+        await ctx.suggest(user, id, build);
+        const ids = await ctx.suggestionIds(id);
+        assert.equal(ids.length, 1);
+        const res = await ctx.resolve(user, id, ids, false);
+        assert.equal(res.status, 200, JSON.stringify(res.body));
+        await ctx.assertDoc(id, 'Hello world');
+      }
+    });
+  }
+
+  test("they can suggest a deletion of the student's words and suggestions", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.ada, id, big);
+    await ctx.suggest(ctx.tara, id, (tr) => tr.delete(1, 10));
+    const [adas, taras] = [ctx.ada, ctx.tara].map(async (author) =>
+      listSuggestions((await ctx.load(id)).doc).find((item) => item.author === author),
+    );
+    assert.equal((await adas).inserted, ' big');
+    assert.equal((await taras).deleted, 'Hello big');
+  });
+
+  test('they can name a version', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    assert.equal((await ctx.call(ctx.tara, 'PUT', `/${id}/history/0/name`, { name: 'Draft' })).status, 204);
+  });
+
+  test('a copy they make is theirs to edit', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    for (const user of reviewers()) {
+      const res = await ctx.call(user, 'POST', `/${id}/history/0/copy`);
+      assert.equal(res.status, 201);
+      assert.equal((await ctx.call(user, 'GET', `/${res.body.id}`)).body.canEdit, true);
+      await ctx.edit(user, res.body.id, atEnd('!'));
+      await ctx.assertDoc(res.body.id, 'Hello world!');
+    }
+    await ctx.assertDoc(id, 'Hello world');
+  });
+
+  test('canEdit is true for the student whose work it is and false for teachers and admins', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    for (const [user, canEdit] of [
+      [ctx.ada, true],
+      [ctx.tara, false],
+      [ctx.alex, false],
+    ]) {
+      assert.equal((await ctx.call(user, 'GET', `/${id}`)).body.canEdit, canEdit, `user ${user}`);
+    }
+  });
+});
+
+describe('clean copies', () => {
+  const copies = async (id) => {
+    const res = await ctx.call(ctx.ada, 'GET', `/${id}/clean-copies`);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return res.body.copies;
+  };
+  const lines = (copy) => copy.paragraphs.map((paragraph) => paragraph.runs.map((run) => run.text).join(''));
+  const summary = async (id) => (await copies(id)).map((copy) => [copy.kind, copy.userId, copy.version, lines(copy)]);
+  const accept = async (id, ids) => {
+    const res = await ctx.resolve(ctx.ada, id, ids, true);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return res.body.version;
+  };
+
+  test('an unknown document is 404', async () => {
+    assert.equal((await ctx.call(ctx.ada, 'GET', '/999999/clean-copies')).status, 404);
+  });
+
+  test("each reviewer's copy applies their suggestions and leaves everyone else's out, newest first", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    const first = await ctx.suggest(ctx.tara, id, big);
+    const second = await ctx.suggest(ctx.alex, id, atEnd('!'));
+    await ctx.suggest(ctx.ada, id, (tr) => tr.insertText('Oh ', 1));
+    assert.deepEqual(await summary(id), [
+      ['suggested', ctx.alex, second, ['Hello world!']],
+      ['suggested', ctx.tara, first, ['Hello big world']],
+    ]);
+    assert.ok((await copies(id)).every((copy) => copy.at));
+  });
+
+  test('paragraphs carry their look as plain runs with no change marks', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, bold);
+    await ctx.suggest(ctx.tara, id, heading);
+    const [copy] = await copies(id);
+    assert.deepEqual(copy.paragraphs, [
+      {
+        attrs: { ...p('', { style: 'h2' }).attrs },
+        runs: [
+          { formats: ['bold'], text: 'Hello' },
+          { formats: [], text: ' world' },
+        ],
+      },
+    ]);
+  });
+
+  test("a reviewer's suggestions share one copy until someone else settles one of them", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    const second = await ctx.suggest(ctx.tara, id, atEnd('!'));
+    assert.deepEqual(await summary(id), [['suggested', ctx.tara, second, ['Hello big world!']]]);
+  });
+
+  test('consecutive accepts share one accepted copy until a reviewer suggests again', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    const round = await ctx.suggest(ctx.tara, id, atEnd('!'));
+    await ctx.suggest(ctx.alex, id, atEnd('?'));
+    const [first, second] = await ctx.suggestionIds(id);
+    await accept(id, [first]);
+    const accepted = await accept(id, [second]);
+
+    let list = await summary(id);
+    assert.deepEqual(
+      list.filter(([kind]) => kind === 'accepted'),
+      [['accepted', ctx.ada, accepted, ['Hello big world!']]],
+    );
+    assert.deepEqual(list.find(([, userId]) => userId === ctx.tara), ['suggested', ctx.tara, round, ['Hello big world!']]);
+
+    const again = await ctx.suggest(ctx.tara, id, (tr) => tr.insertText('Oh ', 1));
+    const all = await ctx.suggestionIds(id);
+    const last = await accept(id, all.filter((suggestion) => suggestion.startsWith(`${ctx.tara}-`)));
+    list = await summary(id);
+    assert.deepEqual(list.slice(0, 2), [
+      ['accepted', ctx.ada, last, ['Oh Hello big world!']],
+      ['suggested', ctx.tara, again, ['Oh Hello big world!']],
+    ]);
+    assert.equal(list.length, 5);
+  });
+
+  test('old copies stay as they were after later edits', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    await accept(id, 'all');
+    const before = await copies(id);
+    assert.equal(before.length, 2);
+    await ctx.edit(ctx.ada, id, (tr) => tr.delete(1, 7));
+    assert.deepEqual(await copies(id), before);
+  });
+
+  test('a reviewer who withdrew everything is not listed', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    assert.equal((await ctx.resolve(ctx.tara, id, 'all', false)).status, 200);
+    assert.deepEqual(await copies(id), []);
+  });
+
+  test("a student's suggestions, and accepting them, are not listed", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.ada, id, big);
+    assert.deepEqual(await copies(id), []);
+    await accept(id, 'all');
+    assert.deepEqual(await copies(id), []);
+  });
+
+  test('the document now has accepted changes only, before and after each decision', async () => {
+    const now = async (id) => lines({ paragraphs: (await ctx.call(ctx.ada, 'GET', `/${id}/clean-copies`)).body.current });
+    const id = await ctx.makeDoc('Hello world');
+    assert.deepEqual(await now(id), ['Hello world']);
+    await ctx.suggest(ctx.tara, id, big);
+    await ctx.suggest(ctx.tara, id, (tr) => tr.insertText('there', 11, 16));
+    assert.deepEqual(await now(id), ['Hello world']);
+    const [first, second] = await ctx.suggestionIds(id);
+    await accept(id, [first]);
+    assert.deepEqual(await now(id), ['Hello big world']);
+    await ctx.resolve(ctx.ada, id, [second], false);
+    assert.deepEqual(await now(id), ['Hello big world']);
+  });
+
+  test('rejecting everything gives a copy of the original', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    const round = await ctx.suggest(ctx.tara, id, big);
+    const { body } = await ctx.resolve(ctx.ada, id, 'all', false);
+    assert.deepEqual(await summary(id), [
+      ['accepted', ctx.ada, body.version, ['Hello world']],
+      ['suggested', ctx.tara, round, ['Hello big world']],
+    ]);
+  });
+
+  test('a copy has the accepted change and the original where one was rejected, in either order', async () => {
+    for (const acceptFirst of [true, false]) {
+      const id = await ctx.makeDoc('Hello world');
+      await ctx.suggest(ctx.tara, id, big);
+      await ctx.suggest(ctx.tara, id, atEnd('!'));
+      const [kept, dropped] = await ctx.suggestionIds(id);
+      const decisions = [[kept, true], [dropped, false]];
+      for (const [suggestion, yes] of acceptFirst ? decisions : decisions.reverse()) await ctx.resolve(ctx.ada, id, [suggestion], yes);
+      const accepted = (await summary(id)).filter(([kind]) => kind === 'accepted');
+      assert.deepEqual(accepted.map((copy) => copy[3]), [['Hello big world']]);
+    }
+  });
+});
