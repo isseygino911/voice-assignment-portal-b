@@ -53,10 +53,10 @@ One organization's teachers, students and admins (under 50 people, private inter
 ## Architecture
 **Changed 2026-12-30:** two repos, side by side in `student_assignment_portal`: `server` (Express 5, ESM, Node 22, MySQL; also holds `shared/` and this plan) and `client` (React, Vite).
 - The server goes on the VPS behind Caddy, the built client on Hostinger web hosting. Both must be under one domain (`portal.x.com`, `api.x.com`), or browsers may block the session cookie.
-- `server/src/middleware/ourSite.js` lets only `APP_URL` call the server from a browser. In development Vite passes `/api` on, so there is one address.
+- `server/src/middleware/ourSite.js` lets only `APP_URL` and `http://localhost:5190` call the server from a browser. In development Vite passes `/api` on, so there is one address.
 - `shared/` is edited in the server repo only. The client has a copy: `npm run shared` there updates it, and its build and tests stop when the copy differs. Deploy both sides together when it changes.
 - To deploy the client: set `VITE_API_URL` in `client/.env.production`, `npm run build`, upload the contents of `dist`, including the hidden `.htaccess`.
-- To deploy the server: `NODE_ENV=production`, `APP_URL` = the website, `GOOGLE_REDIRECT_URI` = `https://<server>/api/auth/google/callback` (also in the Google console), and the website's address in the bucket's CORS rules.
+- To deploy the server: copy `server/.env.production` (not in git) to the VPS as `.env`. It has `NODE_ENV=production`, `APP_URL` = the website, `GOOGLE_REDIRECT_URI` = `https://<server>/api/auth/google/callback` (also in the Google console), and the website's address in the bucket's CORS rules.
 
 **Reuse from `louis/corn_b`** (copy and adapt; separate projects)
 - `src/services/auth.js`, `google.js`, `mailer.js`, `storage.js`

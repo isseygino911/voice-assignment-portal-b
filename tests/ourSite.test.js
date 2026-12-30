@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { setupSuite } from './helpers.js';
+
+process.env.APP_URL = 'https://portal.app.test';
+const { setupSuite } = await import('./helpers.js');
 
 const ctx = setupSuite();
 
@@ -69,6 +71,13 @@ describe('requests from our site', () => {
     assert.deepEqual(methods.sort(), ['GET', 'POST', 'PUT']);
     assert.match(res.headers.get('access-control-allow-headers'), /^content-type$/i);
   });
+});
+
+test('the development website is allowed too', async () => {
+  const origin = 'http://localhost:5190';
+  const res = await create(ctx.ada, { origin, 'sec-fetch-site': 'cross-site' });
+  assert.equal(res.status, 201);
+  assert.equal(res.headers.get('access-control-allow-origin'), origin);
 });
 
 describe('requests from another place', () => {
