@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { findCorrections, statesBetween } from 'shared/corrections.js';
 import { diffVersions, groupVersions, restoreVersion } from 'shared/history.js';
-import { cleanCopy, onlySuggests, reviewRounds } from 'shared/review.js';
+import { cleanCopy, onlySuggests, reviewRounds, suggestedCopy } from 'shared/review.js';
 import { authorOf, emptyDoc, isSuggestion, schema, versionOf } from 'shared/schema.js';
 import { listSuggestions, resolveSuggestions } from 'shared/suggestions.js';
 import { Step, Transform } from 'prosemirror-transform';
@@ -282,14 +282,17 @@ const restore = (id, version, userId) =>
     },
   });
 
-// Every change a teacher or admin suggested, and every change then accepted, as plain text to read. Newest first.
+// Plain text to read: the document now, and earlier rounds of suggestions and decisions, newest first. Teachers and
+// admins also get undecided suggestions applied. A student only ever reads the original plus what was accepted.
 // shortcut: rebuilds and sends every copy at once, load them one by one if a document ever collects hundreds
-const cleanCopies = async (id) => {
+const cleanCopies = async (id, viewer) => {
+  const seesSuggestions = viewer.role !== 'student';
   const document = await getDocument(id);
   const reviewers = new Set(document.people.filter((person) => !mayEdit(person, document)).map((person) => person.id));
   const rows = await readLog(id);
   const copies = [];
   for (const round of reviewRounds(rows, (userId) => reviewers.has(userId))) {
+    if (round.kind === 'suggested' && !seesSuggestions) continue;
     const doc = await documentAt(pool, id, round.version);
     const author = round.kind === 'suggested' ? round.userId : null;
     // They took everything back, so there is nothing of theirs to show.
@@ -297,7 +300,8 @@ const cleanCopies = async (id) => {
     copies.unshift({ ...round, paragraphs: diffVersions(cleanCopy(doc, author), []) });
   }
   const latest = await documentAt(pool, id, document.version);
-  return { current: diffVersions(cleanCopy(latest), []), copies };
+  const isPending = seesSuggestions && listSuggestions(latest).length > 0;
+  return { suggested: isPending ? diffVersions(suggestedCopy(latest), []) : null, current: diffVersions(cleanCopy(latest), []), copies };
 };
 
 const copy = async (id, version, userId) => {

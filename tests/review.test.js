@@ -186,11 +186,12 @@ describe('teachers and admins only suggest', () => {
 });
 
 describe('clean copies', () => {
-  const copies = async (id) => {
-    const res = await ctx.call(ctx.ada, 'GET', `/${id}/clean-copies`);
+  const open = async (id, viewer) => {
+    const res = await ctx.call(viewer, 'GET', `/${id}/clean-copies`);
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    return res.body.copies;
+    return res.body;
   };
+  const copies = async (id) => (await open(id, ctx.alex)).copies;
   const lines = (copy) => copy.paragraphs.map((paragraph) => paragraph.runs.map((run) => run.text).join(''));
   const summary = async (id) => (await copies(id)).map((copy) => [copy.kind, copy.userId, copy.version, lines(copy)]);
   const accept = async (id, ids) => {
@@ -302,6 +303,33 @@ describe('clean copies', () => {
     assert.deepEqual(await now(id), ['Hello big world']);
     await ctx.resolve(ctx.ada, id, [second], false);
     assert.deepEqual(await now(id), ['Hello big world']);
+  });
+
+  test('teachers and admins read every undecided suggestion applied, the student only what was accepted', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    await ctx.suggest(ctx.alex, id, atEnd('!'));
+    const read = async (viewer) => {
+      const { suggested, current, copies: list } = await open(id, viewer);
+      return [suggested && lines({ paragraphs: suggested }), lines({ paragraphs: current }), list.some((copy) => copy.kind === 'suggested')];
+    };
+    for (const user of reviewers()) assert.deepEqual(await read(user), [['Hello big world!'], ['Hello world'], true]);
+    assert.deepEqual(await read(ctx.ada), [null, ['Hello world'], false]);
+
+    const [first, second] = await ctx.suggestionIds(id);
+    await accept(id, [first]);
+    assert.deepEqual(await read(ctx.alex), [['Hello big world!'], ['Hello big world'], true]);
+    assert.deepEqual(await read(ctx.ada), [null, ['Hello big world'], false]);
+    await ctx.resolve(ctx.ada, id, [second], false);
+    assert.deepEqual(await read(ctx.alex), [null, ['Hello big world'], true]);
+    assert.deepEqual(await read(ctx.ada), [null, ['Hello big world'], false]);
+  });
+
+  test("an admin's own document shows them their suggestions applied", async () => {
+    const { body } = await ctx.call(ctx.alex, 'POST', '', { title: 'Mine' });
+    await ctx.suggest(ctx.alex, body.id, (tr) => tr.insertText('Hi', 1));
+    const { suggested, current } = await open(body.id, ctx.alex);
+    assert.deepEqual([lines({ paragraphs: suggested }), lines({ paragraphs: current })], [['Hi'], ['']]);
   });
 
   test('rejecting everything gives a copy of the original', async () => {

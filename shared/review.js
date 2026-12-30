@@ -37,6 +37,9 @@ const onlySuggests = (before, after, steps, userId) => {
 // The document with no marks on it: `author`'s suggestions applied, everyone else's left out.
 const cleanCopy = (doc, author = null) => settle(settle(doc, (by) => by === author, true), () => true, false);
 
+// The document as it would read with everyone's undecided suggestions accepted.
+const suggestedCopy = (doc) => settle(doc, () => true, true);
+
 // Which moments get a clean copy, oldest first, from the log ({ version, userId, createdAt, action }, oldest first).
 // A reviewer's copy grows until someone else settles one of their suggestions. An accepted copy grows with each accept or
 // reject until a reviewer suggests something new, so rejecting everything still gives a copy: the original.
@@ -64,4 +67,4 @@ const reviewRounds = (rows, isReviewer) => {
   return rounds.sort((a, b) => a.version - b.version);
 };
 
-export { onlySuggests, cleanCopy, reviewRounds };
+export { onlySuggests, cleanCopy, suggestedCopy, reviewRounds };

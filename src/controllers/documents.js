@@ -105,7 +105,7 @@ const restore = async (req, res) => {
 };
 
 const cleanCopies = async (req, res) => {
-  const copies = await documents.cleanCopies(docId(req));
+  const copies = await documents.cleanCopies(docId(req), req.user);
   await logView(req, 'document.copies_viewed');
   res.json(copies);
 };
