@@ -1,12 +1,14 @@
 import mysql from 'mysql2/promise';
 
+const isLocal = ['127.0.0.1', 'localhost'].includes(process.env.DB_HOST);
+
 const connectionConfig = {
   host: process.env.DB_HOST,
   port: Number(process.env.DB_PORT) || 3306,
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
-  // Safe only on this machine, where nobody sits between us and MySQL. A remote database must use TLS.
-  allowPublicKeyRetrieval: ['127.0.0.1', 'localhost'].includes(process.env.DB_HOST),
+  // Plain is safe only on this machine, where nobody sits between us and MySQL. A remote database uses verified TLS.
+  ...(isLocal ? { allowPublicKeyRetrieval: true } : { ssl: {} }),
 };
 
 const database = process.env.NODE_ENV === 'test' ? `${process.env.DB_NAME}_test` : process.env.DB_NAME;

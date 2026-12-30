@@ -5,8 +5,11 @@ import { connectionConfig } from '../src/db.js';
 const dir = new URL('../migrations/', import.meta.url);
 const files = (await fs.readdir(dir)).filter((file) => file.endsWith('.sql')).sort();
 
-// Applies pending migrations to the development and test databases.
-for (const database of [process.env.DB_NAME, `${process.env.DB_NAME}_test`]) {
+// Applies pending migrations. In production there is no test database.
+const databases = [process.env.DB_NAME];
+if (process.env.NODE_ENV !== 'production') databases.push(`${process.env.DB_NAME}_test`);
+
+for (const database of databases) {
   const connection = await mysql.createConnection({ ...connectionConfig, database, multipleStatements: true });
   await connection.query(
     'CREATE TABLE IF NOT EXISTS schema_migrations (name VARCHAR(255) PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)',
