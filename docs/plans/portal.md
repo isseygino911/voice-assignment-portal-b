@@ -22,11 +22,16 @@ One organization's teachers, students and admins (under 50 people, private inter
 **Documents**
 - **Changed 2026-12-29:** only the student edits, accepts, rejects and restores. Teachers and admins can only suggest; they also see history, name versions and make copies. The server refuses anything else from them.
 - **Changed 2026-12-30, versions and suggestions:** while suggesting, changes are a draft only their author sees. **Done** shares the draft as one numbered **version**; it is grey when nothing changed. Each change inside it is a **suggestion**. The student accepts or rejects single suggestions or the whole version. **Discard** drops the draft. A draft survives a reload but not closing the tab, which warns first.
+- **Changed 2026-12-30, a sentence several people changed:** the student picks one whole sentence (the original, or as each person left it) and never accepts pieces, which could make a sentence nobody wrote. Sentences only one person changed keep accept/reject per suggestion. `shared/conflicts.js` holds the rule for both server and page.
+  - A later version includes what it kept of the earlier ones, so picking Tara's can bring in words of Alex's.
+  - Rejecting a version leaves later people's sentences whole: what they kept of it becomes part of their suggestion. Accepting one also accepts the earlier ones it builds on. What stays undecided is then one suggestion per person per sentence.
+  - Formatting alone is not a conflict. Joined or split sentences count as one, and so do sentences one suggestion spans.
+  - Known limits: "Dr. Smith" counts as two sentences; two people who drafted at the same time are treated as if the later one built on the earlier.
 - A suggestion's author can withdraw it.
 - A document a teacher or admin creates themselves, such as a starter document or a copy, is theirs to edit.
 - **Clean review** (called "Clean copies" until 2026-12-30), view only, with no strike-through or highlight, each a full document:
   - **Changed 2026-12-30, by the viewer's role, whoever owns the document:** teachers and admins open on *With all suggestions*: every undecided suggestion from every version applied. It is left out when nothing is undecided. Students never see suggested copies, only the original plus what was accepted.
-  - *With suggested changes* (teachers and admins only): as it would read with one teacher's or admin's changes. One copy per person per round; a round ends when the student accepts or rejects one of their suggestions.
+  - *With suggested changes* (teachers and admins only): as it would read with one teacher's or admin's changes, plus earlier ones in the same sentence that they built on. One copy per person per round; a round ends when the student accepts or rejects one of their suggestions.
   - *Document now:* always there, and opens first for students. The original plus accepted changes only, so undecided and rejected suggestions never show in it.
   - *With accepted changes:* what the document became. Accepted changes are in it, rejected ones keep the original (rejecting everything gives a copy of the original). Decisions in a row share one copy, until someone suggests again. Suggestions still pending are left out.
   - They are rebuilt from the edit log, so they never change or go missing, and documents from before this feature have them too.

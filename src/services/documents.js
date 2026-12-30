@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { findCorrections, statesBetween } from 'shared/corrections.js';
 import { diffVersions, groupVersions, restoreVersion } from 'shared/history.js';
+import { pickSentence, settleSuggestions } from 'shared/conflicts.js';
 import { cleanCopy, onlySuggests, reviewRounds, suggestedCopy } from 'shared/review.js';
 import { authorOf, emptyDoc, isSuggestion, schema, versionOf } from 'shared/schema.js';
-import { listSuggestions, resolveSuggestions } from 'shared/suggestions.js';
+import { listSuggestions } from 'shared/suggestions.js';
 import { Step, Transform } from 'prosemirror-transform';
 import { pool, withTransaction } from '../db.js';
 import { HttpError } from '../lib/http.js';
@@ -86,6 +87,12 @@ const stepsSince = async (id, since) => {
   return readSteps(pool, id, since);
 };
 
+// Each suggestion's version number.
+const versionNumbers = async (connection, documentId) => {
+  const [rows] = await connection.query('SELECT id, version FROM suggestions WHERE document_id = ?', [documentId]);
+  return new Map(rows.map((row) => [row.id, row.version]));
+};
+
 // Rejects suggestions signed with someone else's id.
 const recordSuggestions = async (connection, documentId, doc, userId) => {
   const ids = new Set();
@@ -98,8 +105,7 @@ const recordSuggestions = async (connection, documentId, doc, userId) => {
   if (!ids.size) return;
   if ([...ids].some((id) => authorOf(id) !== userId)) throw new HttpError(422, 'Suggestion belongs to someone else');
   // The document row is locked, so two people sharing at once get different numbers.
-  const [earlier] = await connection.query('SELECT id, version FROM suggestions WHERE document_id = ?', [documentId]);
-  const versions = new Map(earlier.map((row) => [versionOf(row.id), row.version]));
+  const versions = new Map([...(await versionNumbers(connection, documentId))].map(([id, version]) => [versionOf(id), version]));
   const rows = [...ids].map((id) => {
     if (!versions.has(versionOf(id))) versions.set(versionOf(id), Math.max(0, ...versions.values()) + 1);
     return [documentId, id, userId, versions.get(versionOf(id))];
@@ -116,7 +122,7 @@ const commit = async (id, { userId, clientId, decides = false, edit }) => {
     const canEdit = mayEdit({ id: userId }, row);
     if (decides && !canEdit) throw new HttpError(403, 'Only the student can do this');
     const before = schema.nodeFromJSON(row.content);
-    const { doc: edited, steps, corrections = [], action = null } = await edit(before, connection, row);
+    const { doc: edited, steps, corrections = [], action = null, withdraws = null } = await edit(before, connection, row);
     if (!steps.length) return row.version;
     try {
       edited.check();
@@ -125,7 +131,9 @@ const commit = async (id, { userId, clientId, decides = false, edit }) => {
     }
     await recordSuggestions(connection, id, edited, userId);
     const doc = corrections.reduce((current, step) => step.apply(current).doc, edited);
-    if (!canEdit && !onlySuggests(before, doc, [...steps, ...corrections], userId)) throw new HttpError(403, 'You can only suggest changes to this document');
+    // Withdrawing words someone built on hands those over to them, so there it is whose suggestions they were that counts.
+    const isAllowed = canEdit || (withdraws ? withdraws.every((suggestionId) => authorOf(suggestionId) === userId) : onlySuggests(before, doc, [...steps, ...corrections], userId));
+    if (!isAllowed) throw new HttpError(403, 'You can only suggest changes to this document');
     const logged = [...steps.map((step) => [step, clientId]), ...corrections.map((step) => [step, `${clientId}/corrected`])];
     const now = new Date();
     const next = row.version + logged.length;
@@ -184,31 +192,33 @@ const appendSteps = (id, { userId, clientId, version, steps }) =>
   });
 
 // Runs here, on the current document, so two people resolving the same suggestion cannot undo each other.
-const resolve = (id, { userId, clientId, ids, accept }) =>
+// Either accepts or rejects `ids`, or, with `pick`, settles the sentence they make up as it read in that version (0: the original).
+const resolve = (id, { userId, clientId, ids, accept, pick }) =>
   commit(id, {
     userId,
     clientId: `${clientId}/resolve`,
-    decides: accept,
+    decides: accept || pick !== undefined,
     edit: async (before, connection) => {
-      const wanted = ids === 'all' ? null : new Set(ids);
-      const resolved = new Set();
-      const matches = (suggestionId) => {
-        const match = !wanted || wanted.has(suggestionId);
-        if (match) resolved.add(suggestionId);
-        return match;
-      };
-      const { doc, steps } = resolveSuggestions(new Transform(before), matches, accept);
-      if (!steps.length) throw new HttpError(409, 'This suggestion was already resolved');
-      for (const { id: suggestionId, inserted, deleted, formats } of listSuggestions(before).filter((item) => resolved.has(item.id))) {
+      const pending = listSuggestions(before);
+      const versions = await versionNumbers(connection, id);
+      const tr = new Transform(before);
+      const wanted = new Set(pending.map((item) => item.id).filter((suggestionId) => ids === 'all' || ids.includes(suggestionId)));
+      const settled = pick === undefined ? settleSuggestions(tr, versions, wanted, accept) : pickSentence(tr, versions, ids, pick);
+      if (!settled) throw new HttpError(409, 'This sentence has changed. Look at it again, then choose.');
+      if (!tr.steps.length) throw new HttpError(409, 'This suggestion was already resolved');
+      const [accepted, rejected] = [[...settled.accepted], [...settled.rejected]];
+      for (const { id: suggestionId, inserted, deleted, formats } of pending) {
+        if (![...accepted, ...rejected].includes(suggestionId)) continue;
         await connection.query('UPDATE suggestions SET accepted = ?, resolved_by = ?, resolved_at = NOW(3), summary = ? WHERE document_id = ? AND id = ?', [
-          accept,
+          accepted.includes(suggestionId),
           userId,
           JSON.stringify({ inserted, deleted, formats }),
           id,
           suggestionId,
         ]);
       }
-      return { doc, steps, action: { type: accept ? 'accept' : 'reject', ids: [...resolved] } };
+      const action = accepted.length ? { type: 'accept', ids: accepted, ...(rejected.length && { rejected }) } : { type: 'reject', ids: rejected };
+      return { doc: tr.doc, steps: tr.steps, action, withdraws: rejected };
     },
   });
 
@@ -290,6 +300,7 @@ const cleanCopies = async (id, viewer) => {
   const document = await getDocument(id);
   const reviewers = new Set(document.people.filter((person) => !mayEdit(person, document)).map((person) => person.id));
   const rows = await readLog(id);
+  const versions = await versionNumbers(pool, id);
   const copies = [];
   for (const round of reviewRounds(rows, (userId) => reviewers.has(userId))) {
     if (round.kind === 'suggested' && !seesSuggestions) continue;
@@ -297,7 +308,7 @@ const cleanCopies = async (id, viewer) => {
     const author = round.kind === 'suggested' ? round.userId : null;
     // They took everything back, so there is nothing of theirs to show.
     if (author && !listSuggestions(doc).some((item) => item.author === author)) continue;
-    copies.unshift({ ...round, paragraphs: diffVersions(cleanCopy(doc, author), []) });
+    copies.unshift({ ...round, paragraphs: diffVersions(cleanCopy(doc, author, versions), []) });
   }
   const latest = await documentAt(pool, id, document.version);
   const isPending = seesSuggestions && listSuggestions(latest).length > 0;

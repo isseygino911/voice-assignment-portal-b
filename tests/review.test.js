@@ -205,13 +205,13 @@ describe('clean copies', () => {
   });
 
   test("each reviewer's copy applies their suggestions and leaves everyone else's out, newest first", async () => {
-    const id = await ctx.makeDoc('Hello world');
+    const id = await ctx.makeDoc('Hello world. Bye');
     const first = await ctx.suggest(ctx.tara, id, big);
     const second = await ctx.suggest(ctx.alex, id, atEnd('!'));
     await ctx.suggest(ctx.ada, id, (tr) => tr.insertText('Oh ', 1));
     assert.deepEqual(await summary(id), [
-      ['suggested', ctx.alex, second, ['Hello world!']],
-      ['suggested', ctx.tara, first, ['Hello big world']],
+      ['suggested', ctx.alex, second, ['Hello world. Bye!']],
+      ['suggested', ctx.tara, first, ['Hello big world. Bye']],
     ]);
     assert.ok((await copies(id)).every((copy) => copy.at));
   });
@@ -260,8 +260,8 @@ describe('clean copies', () => {
     const last = await accept(id, all.filter((suggestion) => suggestion.startsWith(`${ctx.tara}-`)));
     list = await summary(id);
     assert.deepEqual(list.slice(0, 2), [
-      ['accepted', ctx.ada, last, ['Oh Hello big world!']],
-      ['suggested', ctx.tara, again, ['Oh Hello big world!']],
+      ['accepted', ctx.ada, last, ['Oh Hello big world!?']], // written on top of Alex's question mark
+      ['suggested', ctx.tara, again, ['Oh Hello big world!?']],
     ]);
     assert.equal(list.length, 5);
   });
@@ -352,6 +352,88 @@ describe('clean copies', () => {
       for (const [suggestion, yes] of acceptFirst ? decisions : decisions.reverse()) await ctx.resolve(ctx.ada, id, [suggestion], yes);
       const accepted = (await summary(id)).filter(([kind]) => kind === 'accepted');
       assert.deepEqual(accepted.map((copy) => copy[3]), [['Hello big world']]);
+    }
+  });
+});
+
+describe('a sentence two people changed', () => {
+  const ORIGINAL = 'The team visited the museum.';
+  const ALEXS = 'The team visited the old science museum.';
+  const TARAS = 'The team toured the old history museum.';
+  // Tara's version is written on top of Alex's. Returns the document and both versions' suggestion ids.
+  const makeShared = async () => {
+    const id = await ctx.makeDoc(ORIGINAL);
+    await ctx.suggest(ctx.alex, id, (tr) => tr.insertText('old science ', 22));
+    await ctx.suggest(ctx.tara, id, (tr) => tr.insertText('history', 26, 33));
+    await ctx.suggest(ctx.tara, id, (tr) => tr.insertText('toured', 10, 17));
+    const ids = await ctx.suggestionIds(id);
+    const [alexs, taras] = reviewers().toReversed().map((author) => ids.filter((suggestion) => suggestion.startsWith(`${author}-`)));
+    return { id, ids, alexs, taras };
+  };
+  const pick = (user, id, ids, version, extra) => ctx.call(user, 'POST', `/${id}/resolve`, { clientId: `${user}-client`, ids, pick: version, ...extra });
+  const records = async (id) => new Map((await ctx.call(ctx.ada, 'GET', `/${id}/suggestions`)).body.suggestions.map((item) => [item.id, item]));
+  const ok = async (request) => {
+    const res = await request;
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  };
+
+  for (const [label, version, text] of [['the original', 0, ORIGINAL], ["Alex's", 1, ALEXS], ["Tara's", 3, TARAS]]) {
+    test(`the student picks ${label}`, async () => {
+      const { id, ids, alexs, taras } = await makeShared();
+      await ok(pick(ctx.ada, id, ids, version));
+      await ctx.assertDoc(id, text);
+      const found = await records(id);
+      assert.deepEqual([...alexs, ...taras].map((item) => found.get(item).accepted), [...alexs.map(() => version >= 1), ...taras.map(() => version === 3)]);
+      assert.equal((await ctx.call(ctx.ada, 'GET', `/${id}/history`)).status, 200);
+    });
+  }
+
+  test('only the student picks, and only a sentence that is still the same', async () => {
+    const { id, ids, alexs } = await makeShared();
+    for (const user of reviewers()) await assertForbidden(id, () => pick(user, id, ids, 0));
+    assert.equal((await pick(ctx.ada, id, alexs, 1)).status, 409);
+    assert.equal((await pick(ctx.ada, id, ids, 7)).status, 409);
+    await ok(pick(ctx.ada, id, ids, 1));
+    assert.equal((await pick(ctx.ada, id, ids, 1)).status, 409);
+  });
+
+  test('refuses an odd request', async () => {
+    const { id, ids } = await makeShared();
+    for (const [version, extra] of [[-1], [1.5], ['1'], [null], [1, { accept: true }], [1, { ids: 'all' }]]) {
+      assert.equal((await pick(ctx.ada, id, ids, version, extra)).status, 400, JSON.stringify([version, extra]));
+    }
+  });
+
+  test("rejecting Alex's, or Alex withdrawing it, keeps Tara's sentence whole", async () => {
+    for (const user of [ctx.ada, ctx.alex]) {
+      const { id, alexs, taras } = await makeShared();
+      await ok(ctx.resolve(user, id, alexs, false));
+      const left = await ctx.suggestionIds(id);
+      assert.equal(left.length, 1);
+      assert.ok(taras.includes(left[0]));
+      assert.equal((await records(id)).get(alexs[0]).accepted, false);
+      await ok(ctx.resolve(ctx.ada, id, left, true));
+      await ctx.assertDoc(id, TARAS);
+    }
+  });
+
+  test("Tara cannot use withdrawing to remove Alex's", async () => {
+    const { id, ids, alexs } = await makeShared();
+    for (const wanted of [ids, alexs]) await assertForbidden(id, () => ctx.resolve(ctx.tara, id, wanted, false));
+  });
+
+  test('version history and older clean copies survive every way of settling it', async () => {
+    for (const settle of [(id, { alexs }) => ctx.resolve(ctx.ada, id, alexs, true), (id, { alexs }) => ctx.resolve(ctx.ada, id, alexs, false), (id, { ids }) => pick(ctx.ada, id, ids, 1)]) {
+      const { id, ...groups } = await makeShared();
+      const { version: undecided } = await ctx.load(id);
+      await ok(settle(id, groups));
+      const { version } = await ctx.load(id);
+      assert.equal((await ctx.call(ctx.ada, 'GET', `/${id}/history/diff?from=0&to=${version}`)).status, 200);
+      const { copies } = (await ctx.call(ctx.alex, 'GET', `/${id}/clean-copies`)).body;
+      const taras = copies.find((copy) => copy.kind === 'suggested' && copy.userId === ctx.tara);
+      assert.equal(taras.paragraphs[0].runs.map((run) => run.text).join(''), TARAS);
+      await ok(ctx.call(ctx.ada, 'POST', `/${id}/history/${undecided}/restore`));
+      assert.equal((await ctx.suggestionIds(id)).length, 3);
     }
   });
 });

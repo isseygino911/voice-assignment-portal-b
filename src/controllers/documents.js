@@ -76,10 +76,11 @@ const append = async (req, res) => {
 };
 
 const resolve = async (req, res) => {
-  const { ids, accept } = req.body ?? {};
+  const { ids, accept, pick } = req.body ?? {};
   const valid = ids === 'all' || (Array.isArray(ids) && ids.length && ids.every((id) => typeof id === 'string'));
-  if (!valid || typeof accept !== 'boolean') throw new HttpError(400, 'Invalid suggestions');
-  res.json(await documents.resolve(docId(req), { userId: req.user.id, clientId: clientId(req), ids, accept }));
+  const isPick = Number.isInteger(pick) && pick >= 0 && ids !== 'all' && accept === undefined;
+  if (!valid || !(isPick || (typeof accept === 'boolean' && pick === undefined))) throw new HttpError(400, 'Invalid suggestions');
+  res.json(await documents.resolve(docId(req), { userId: req.user.id, clientId: clientId(req), ids, accept, pick }));
 };
 
 const suggestions = async (req, res) => res.json({ suggestions: await documents.suggestionRecords(docId(req)) });

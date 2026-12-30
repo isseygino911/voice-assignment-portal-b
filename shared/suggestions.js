@@ -307,22 +307,27 @@ const resolveSuggestions = (tr, matches, accept) => {
   return tr;
 };
 
-// One entry per suggestion, in document order, for the side cards.
+// One entry per suggestion, in document order, for the side cards. Text from separate places has … in between.
 const listSuggestions = (doc) => {
   const found = new Map();
+  const places = {};
+  let unchanged = 0; // how many stretches of unchanged text came before
   doc.descendants((node, pos) => {
+    if (node.isText && !node.marks.some(({ type }) => type === insertion || type === deletion)) unchanged++;
     for (const mark of node.marks.filter(isSuggestion)) {
       const { id, change } = mark.attrs;
       if (!found.has(id)) found.set(id, { id, author: authorOf(id), inserted: '', deleted: '', formats: [], from: pos, to: pos });
       const entry = found.get(id);
       entry.to = pos + (node.isText ? node.nodeSize : 1);
-      const text = node.isText ? node.text : '\n';
-      if (mark.type === insertion) entry.inserted += text;
-      else if (mark.type === deletion) entry.deleted += text;
-      else if (!entry.formats.some((known) => JSON.stringify(known) === JSON.stringify(change))) entry.formats.push(change);
+      if (mark.type !== format) {
+        const key = mark.type === insertion ? 'inserted' : 'deleted';
+        const seen = (places[id] ??= {});
+        entry[key] += (entry[key] && seen[key] !== unchanged ? ' … ' : '') + (node.isText ? node.text : '\n');
+        seen[key] = unchanged;
+      } else if (!entry.formats.some((known) => JSON.stringify(known) === JSON.stringify(change))) entry.formats.push(change);
     }
   });
   return [...found.values()];
 };
 
-export { hasRealText, interceptEdit, resolveSuggestions, listSuggestions };
+export { hasRealText, removeContent, interceptEdit, resolveSuggestions, listSuggestions };

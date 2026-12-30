@@ -43,7 +43,7 @@ describe("typing inside someone else's suggestion", () => {
 
   test('direct typing is ordinary text that survives a reject', () => {
     const doc = edit(inserted, B, (tr) => tr.insertText('X', 10), false);
-    assert.deepEqual(cards(doc), [{ author: A, inserted: ' big brave', deleted: '' }]);
+    assert.deepEqual(cards(doc), [{ author: A, inserted: ' big …  brave', deleted: '' }]);
     assert.equal(resolveBy(doc, A, false).textContent, 'HelloX world');
   });
 

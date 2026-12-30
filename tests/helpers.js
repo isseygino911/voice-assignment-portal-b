@@ -52,7 +52,8 @@ const setupSuite = () => {
     ctx.tara = await ctx.addUser('tara', 'approved', 'teacher');
     ctx.alex = await ctx.addUser('alex', 'approved', 'admin');
     await ctx.assign(ctx.tara, ctx.ada);
-    ctx.server = createApp().listen(0);
+    // Named, because on all addresses it can land on a port another program already answers on here.
+    ctx.server = createApp().listen(0, '127.0.0.1');
     await once(ctx.server, 'listening');
     ctx.base = `http://127.0.0.1:${ctx.server.address().port}`;
   });

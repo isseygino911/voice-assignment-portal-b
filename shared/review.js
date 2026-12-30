@@ -1,8 +1,9 @@
 import { Transform } from 'prosemirror-transform';
+import { readByAuthor } from './conflicts.js';
 import { authorOf } from './schema.js';
 import { resolveSuggestions } from './suggestions.js';
 
-const settle = (doc, matches, accept) => resolveSuggestions(new Transform(doc), (id) => matches(authorOf(id)), accept).doc;
+const settle = (doc, matches, accept) => resolveSuggestions(new Transform(doc), matches, accept).doc;
 
 // Whether every word and line break that is not the user's own suggestion is still the original one. The same text put
 // back is not: history would credit it to them, and whoever is typing in it would lose their place.
@@ -30,12 +31,13 @@ const keepsOthers = (before, after, steps, userId) => {
 
 // Whether the user's own suggestions are all that `steps` changed. Taking those out of both must leave the same document.
 const onlySuggests = (before, after, steps, userId) => {
-  const isOwn = (author) => author === userId;
+  const isOwn = (id) => authorOf(id) === userId;
   return settle(before, isOwn, false).eq(settle(after, isOwn, false)) && keepsOthers(before, after, steps, userId);
 };
 
-// The document with no marks on it: `author`'s suggestions applied, everyone else's left out.
-const cleanCopy = (doc, author = null) => settle(settle(doc, (by) => by === author, true), () => true, false);
+// The document with no marks on it: `author`'s suggestions applied, everyone else's left out. In a sentence they changed on
+// top of someone else, it reads as they left it. That needs `versions`, which maps each suggestion to its version number.
+const cleanCopy = (doc, author = null, versions = new Map()) => settle(settle(doc, readByAuthor(doc, versions, author), true), () => true, false);
 
 // The document as it would read with everyone's undecided suggestions accepted.
 const suggestedCopy = (doc) => settle(doc, () => true, true);
@@ -55,7 +57,7 @@ const reviewRounds = (rows, isReviewer) => {
   };
   for (const row of rows) {
     const { userId, action } = row;
-    const authors = new Set(action?.ids?.map(authorOf));
+    const authors = new Set([...(action?.ids ?? []), ...(action?.rejected ?? [])].map(authorOf));
     if (isReviewer(userId) && (!action || (action.type === 'reject' && authors.has(userId)))) {
       extend(userId, 'suggested', row);
       if (!action) open.delete('accepted');
