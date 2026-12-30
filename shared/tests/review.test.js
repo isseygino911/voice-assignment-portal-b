@@ -91,6 +91,10 @@ describe('reviewRounds', () => {
     assert.deepEqual(rounds([row(1, A), row(2, A, 'reject', A)]), [['suggested', 2, A]]);
   });
 
+  test("a reviewer's decision on a student's suggestion makes a round", () => {
+    for (const type of ['accept', 'reject']) assert.deepEqual(rounds([row(1, STUDENT), row(2, A, type, STUDENT)]), [['accepted', 2, A]]);
+  });
+
   test("a student's suggestions and accepting them make no rounds", () => {
     assert.deepEqual(rounds([row(1, STUDENT), row(2, STUDENT, 'accept', STUDENT)]), []);
   });

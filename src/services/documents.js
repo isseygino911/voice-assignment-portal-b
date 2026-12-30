@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { findCorrections, statesBetween } from 'shared/corrections.js';
 import { diffVersions, groupVersions, restoreVersion } from 'shared/history.js';
-import { pickSentence, settleSuggestions } from 'shared/conflicts.js';
+import { listConflicts, pickSentence, settleSuggestions } from 'shared/conflicts.js';
 import { cleanCopy, onlySuggests, reviewRounds, suggestedCopy } from 'shared/review.js';
 import { authorOf, emptyDoc, isSuggestion, schema, versionOf } from 'shared/schema.js';
 import { listSuggestions } from 'shared/suggestions.js';
@@ -58,7 +58,7 @@ const ownerFor = async (id, viewer) => {
   return createdBy;
 };
 
-// The student whose work it is decides, and everyone else only suggests. What teachers and admins create is theirs.
+// Only the student whose work it is edits, and everyone else suggests. What teachers and admins create is theirs.
 const mayEdit = ({ id }, { createdBy }) => id === createdBy;
 
 const getDocument = async (id, userId) => {
@@ -122,7 +122,7 @@ const commit = async (id, { userId, clientId, decides = false, edit }) => {
     const canEdit = mayEdit({ id: userId }, row);
     if (decides && !canEdit) throw new HttpError(403, 'Only the student can do this');
     const before = schema.nodeFromJSON(row.content);
-    const { doc: edited, steps, corrections = [], action = null, withdraws = null } = await edit(before, connection, row);
+    const { doc: edited, steps, corrections = [], action = null } = await edit(before, connection, row);
     if (!steps.length) return row.version;
     try {
       edited.check();
@@ -131,9 +131,8 @@ const commit = async (id, { userId, clientId, decides = false, edit }) => {
     }
     await recordSuggestions(connection, id, edited, userId);
     const doc = corrections.reduce((current, step) => step.apply(current).doc, edited);
-    // Withdrawing words someone built on hands those over to them, so there it is whose suggestions they were that counts.
-    const isAllowed = canEdit || (withdraws ? withdraws.every((suggestionId) => authorOf(suggestionId) === userId) : onlySuggests(before, doc, [...steps, ...corrections], userId));
-    if (!isAllowed) throw new HttpError(403, 'You can only suggest changes to this document');
+    // Accepting and rejecting have their own check.
+    if (!canEdit && !action && !onlySuggests(before, doc, [...steps, ...corrections], userId)) throw new HttpError(403, 'You can only suggest changes to this document');
     const logged = [...steps.map((step) => [step, clientId]), ...corrections.map((step) => [step, `${clientId}/corrected`])];
     const now = new Date();
     const next = row.version + logged.length;
@@ -191,14 +190,36 @@ const appendSteps = (id, { userId, clientId, version, steps }) =>
     },
   });
 
+// Suggestions that took in someone's words when those were withdrawn or rejected. They still carry one person's name.
+// shortcut: a copy starts a new log and forgets this, store it with the suggestion if students copy documents mid-review
+const mixedSuggestions = async (connection, documentId) => {
+  const [rows] = await connection.query(
+    `SELECT DISTINCT JSON_UNQUOTE(JSON_EXTRACT(step, '$.mark.attrs.id')) AS id FROM document_steps
+     WHERE document_id = ? AND JSON_UNQUOTE(JSON_EXTRACT(action, '$.type')) IN ('accept', 'reject') AND JSON_UNQUOTE(JSON_EXTRACT(step, '$.stepType')) IN ('addMark', 'addNodeMark')`,
+    [documentId],
+  );
+  return new Set(rows.map(({ id }) => id));
+};
+
+// Someone who may not edit withdraws their own suggestions, and decides on the student's. Where a teacher or admin
+// changed the same sentence, the student decides, or they could approve their own words.
+const checkMaySettle = async (connection, { userId, row, doc, versions, accepted, rejected }) => {
+  if (mayEdit({ id: userId }, row)) return;
+  const mixed = await mixedSuggestions(connection, row.id);
+  const inConflict = new Set(listConflicts(doc, versions).flatMap(({ ids }) => ids));
+  const mayDecide = (id) => authorOf(id) === row.createdBy && !mixed.has(id) && !inConflict.has(id);
+  if (accepted.every(mayDecide) && rejected.every((id) => authorOf(id) === userId || mayDecide(id))) return;
+  throw new HttpError(403, 'Only the student can decide on this, because a teacher or admin suggested part of it');
+};
+
 // Runs here, on the current document, so two people resolving the same suggestion cannot undo each other.
 // Either accepts or rejects `ids`, or, with `pick`, settles the sentence they make up as it read in that version (0: the original).
 const resolve = (id, { userId, clientId, ids, accept, pick }) =>
   commit(id, {
     userId,
     clientId: `${clientId}/resolve`,
-    decides: accept || pick !== undefined,
-    edit: async (before, connection) => {
+    decides: pick !== undefined,
+    edit: async (before, connection, row) => {
       const pending = listSuggestions(before);
       const versions = await versionNumbers(connection, id);
       const tr = new Transform(before);
@@ -207,6 +228,7 @@ const resolve = (id, { userId, clientId, ids, accept, pick }) =>
       if (!settled) throw new HttpError(409, 'This sentence has changed. Look at it again, then choose.');
       if (!tr.steps.length) throw new HttpError(409, 'This suggestion was already resolved');
       const [accepted, rejected] = [[...settled.accepted], [...settled.rejected]];
+      await checkMaySettle(connection, { userId, row, doc: before, versions, accepted, rejected });
       for (const { id: suggestionId, inserted, deleted, formats } of pending) {
         if (![...accepted, ...rejected].includes(suggestionId)) continue;
         await connection.query('UPDATE suggestions SET accepted = ?, resolved_by = ?, resolved_at = NOW(3), summary = ? WHERE document_id = ? AND id = ?', [
@@ -218,7 +240,7 @@ const resolve = (id, { userId, clientId, ids, accept, pick }) =>
         ]);
       }
       const action = accepted.length ? { type: 'accept', ids: accepted, ...(rejected.length && { rejected }) } : { type: 'reject', ids: rejected };
-      return { doc: tr.doc, steps: tr.steps, action, withdraws: rejected };
+      return { doc: tr.doc, steps: tr.steps, action };
     },
   });
 
@@ -231,7 +253,8 @@ const suggestionRecords = async (id) => {
      FROM suggestions WHERE document_id = ? ORDER BY resolved_at DESC, version DESC`,
     [id],
   );
-  return rows.map(({ summary, accepted, ...row }) => ({ ...row, ...summary, accepted: accepted === null ? null : Boolean(accepted) }));
+  const mixed = await mixedSuggestions(pool, id);
+  return rows.map(({ summary, accepted, ...row }) => ({ ...row, ...summary, isMixed: mixed.has(row.id), accepted: accepted === null ? null : Boolean(accepted) }));
 };
 
 const documentAt = async (connection, id, version) => {

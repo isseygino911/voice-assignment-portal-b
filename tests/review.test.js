@@ -31,7 +31,7 @@ const assertForbidden = async (id, send) => {
 
 const sendStep = async (user, id, step) => ctx.append(user, id, (await ctx.load(id)).version, [step]);
 
-describe('teachers and admins only suggest', () => {
+describe('teachers and admins suggest, and decide on what the student suggests', () => {
   for (const [label, build] of [
     ['typing', atEnd('!')],
     ['deleting', (tr) => tr.delete(6, 12)],
@@ -44,23 +44,80 @@ describe('teachers and admins only suggest', () => {
     });
   }
 
-  test("accepting any suggestion gets 403, their own included", async () => {
+  test("accepting a teacher's suggestion gets 403, their own included", async () => {
     const id = await ctx.makeDoc('Hello world');
     await ctx.suggest(ctx.tara, id, big);
     const ids = await ctx.suggestionIds(id);
     for (const user of reviewers()) await assertForbidden(id, () => ctx.resolve(user, id, ids, true));
   });
 
-  test("rejecting someone else's suggestion gets 403", async () => {
+  test("rejecting another reviewer's suggestion gets 403", async () => {
     const id = await ctx.makeDoc('Hello world');
-    await ctx.suggest(ctx.ada, id, big);
     await ctx.suggest(ctx.alex, id, atEnd('!'));
-    for (const suggestion of await ctx.suggestionIds(id)) await assertForbidden(id, () => ctx.resolve(ctx.tara, id, [suggestion], false));
+    await assertForbidden(id, async () => ctx.resolve(ctx.tara, id, await ctx.suggestionIds(id), false));
   });
 
-  test("resolving 'all' with other people's suggestions pending gets 403", async () => {
+  test("they can accept and reject the student's suggestions, and the record says who did", async () => {
+    for (const user of reviewers()) {
+      const id = await ctx.makeDoc('Hello world. Bye');
+      await ctx.suggest(ctx.ada, id, big);
+      await ctx.suggest(ctx.ada, id, atEnd('!'));
+      const [first, second] = await ctx.suggestionIds(id);
+      assert.equal((await ctx.resolve(user, id, [first], true)).status, 200);
+      assert.equal((await ctx.resolve(user, id, [second], false)).status, 200);
+      await ctx.assertDoc(id, 'Hello big world. Bye');
+      const { suggestions } = (await ctx.call(ctx.ada, 'GET', `/${id}/suggestions`)).body;
+      assert.deepEqual(new Map(suggestions.map((item) => [item.id, [item.accepted, item.resolvedBy]])), new Map([[first, [true, user]], [second, [false, user]]]));
+    }
+  });
+
+  test("accepting a student's suggestion written on top of a teacher's gets 403, and so does picking the sentence", async () => {
     const id = await ctx.makeDoc('Hello world');
     await ctx.suggest(ctx.tara, id, big);
+    await ctx.suggest(ctx.ada, id, atEnd('!'));
+    const ids = await ctx.suggestionIds(id);
+    const adas = ids.filter((suggestion) => suggestion.startsWith(`${ctx.ada}-`));
+    for (const user of reviewers()) {
+      await assertForbidden(id, () => ctx.resolve(user, id, adas, true));
+      for (const pick of [0, 2]) await assertForbidden(id, () => ctx.call(user, 'POST', `/${id}/resolve`, { clientId: `${user}-client`, ids, pick }));
+    }
+  });
+
+  test("deciding on the student's part of a sentence a teacher also changed gets 403, whoever built on whom", async () => {
+    for (const authors of [[ctx.ada, ctx.tara], [ctx.tara, ctx.ada]]) {
+      const id = await ctx.makeDoc('Hello world');
+      await ctx.suggest(authors[0], id, big);
+      await ctx.suggest(authors[1], id, atEnd('!'));
+      const adas = (await ctx.suggestionIds(id)).filter((suggestion) => suggestion.startsWith(`${ctx.ada}-`));
+      for (const user of reviewers()) for (const accept of [true, false]) await assertForbidden(id, () => ctx.resolve(user, id, adas, accept));
+      await assertForbidden(id, () => ctx.resolve(ctx.tara, id, 'all', false));
+    }
+  });
+
+  test('a teacher cannot approve their own words by withdrawing them into what the student built on them', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.tara, id, big);
+    await ctx.suggest(ctx.ada, id, atEnd('!'));
+    const [taras] = (await ctx.suggestionIds(id)).filter((suggestion) => suggestion.startsWith(`${ctx.tara}-`));
+    assert.equal((await ctx.resolve(ctx.tara, id, [taras], false)).status, 200);
+    const [adas, ...others] = await ctx.suggestionIds(id);
+    assert.deepEqual(others, []);
+    const { suggestions } = (await ctx.call(ctx.tara, 'GET', `/${id}/suggestions`)).body;
+    assert.equal(suggestions.find((item) => item.id === adas).isMixed, true);
+    for (const user of reviewers()) for (const accept of [true, false]) await assertForbidden(id, () => ctx.resolve(user, id, [adas], accept));
+    assert.equal((await ctx.resolve(ctx.ada, id, [adas], true)).status, 200);
+    await ctx.assertDoc(id, 'Hello big world!');
+  });
+
+  test("another student gets 404 for deciding", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.ada, id, big);
+    assert.equal((await ctx.resolve(ctx.ben, id, 'all', true)).status, 404);
+  });
+
+  test("resolving 'all' with another reviewer's suggestions pending gets 403", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.alex, id, big);
     await ctx.suggest(ctx.ada, id, atEnd('!'));
     for (const accept of [true, false]) await assertForbidden(id, () => ctx.resolve(ctx.tara, id, 'all', accept));
   });
@@ -281,6 +338,13 @@ describe('clean copies', () => {
     await ctx.suggest(ctx.tara, id, big);
     assert.equal((await ctx.resolve(ctx.tara, id, 'all', false)).status, 200);
     assert.deepEqual(await copies(id), []);
+  });
+
+  test("a teacher's decision on a student's suggestion gets a copy", async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.suggest(ctx.ada, id, big);
+    const { body } = await ctx.resolve(ctx.tara, id, 'all', true);
+    assert.deepEqual(await summary(id), [['accepted', ctx.tara, body.version, ['Hello big world']]]);
   });
 
   test("a student's suggestions, and accepting them, are not listed", async () => {

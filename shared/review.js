@@ -44,7 +44,7 @@ const suggestedCopy = (doc) => settle(doc, () => true, true);
 
 // Which moments get a clean copy, oldest first, from the log ({ version, userId, createdAt, action }, oldest first).
 // A reviewer's copy grows until someone else settles one of their suggestions. An accepted copy grows with each accept or
-// reject until a reviewer suggests something new, so rejecting everything still gives a copy: the original.
+// reject between a student and a reviewer until a reviewer suggests something new, so rejecting everything still gives a copy: the original.
 const reviewRounds = (rows, isReviewer) => {
   const rounds = [];
   const open = new Map(); // reviewer, or 'accepted', to the round still growing
@@ -63,7 +63,7 @@ const reviewRounds = (rows, isReviewer) => {
       if (!action) open.delete('accepted');
     }
     for (const author of authors) if (author !== userId) open.delete(author);
-    const settled = [...authors].some((author) => isReviewer(author) && (action.type === 'accept' || author !== userId));
+    const settled = [...authors].some((author) => (isReviewer(author) ? action.type === 'accept' || author !== userId : isReviewer(userId)));
     if (settled) extend('accepted', 'accepted', row);
   }
   return rounds.sort((a, b) => a.version - b.version);

@@ -167,7 +167,7 @@ describe('resolve', () => {
     await ctx.resolve(ctx.ada, id, [suggestion], true);
     const [{ resolvedAt, sharedAt, ...item }] = (await ctx.call(ctx.ada, 'GET', `/${id}/suggestions`)).body.suggestions;
     assert.ok(resolvedAt && sharedAt);
-    assert.deepEqual(item, { id: suggestion, author: ctx.tara, version: 1, accepted: true, resolvedBy: ctx.ada, inserted: 'there', deleted: 'world', formats: [] });
+    assert.deepEqual(item, { id: suggestion, author: ctx.tara, version: 1, accepted: true, isMixed: false, resolvedBy: ctx.ada, inserted: 'there', deleted: 'world', formats: [] });
   });
 
   for (const { label, build, accepted } of cases) {
