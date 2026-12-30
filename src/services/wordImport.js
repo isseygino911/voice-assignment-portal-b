@@ -244,4 +244,4 @@ const readWordFile = async (buffer) => {
   return { content: doc.toJSON(), leftOut: Object.entries(counts).map(([what, count]) => ({ what, count })) };
 };
 
-export { readWordFile };
+export { readWordFile, SINGLE_LINE, TWIPS_PER_INDENT, TWIPS_PER_POINT };

@@ -201,6 +201,8 @@ describe('opening a Word file in the editor', () => {
     const [documentId, ...others] = answers.map(({ body }) => body.documentId);
     assert.ok(others.every((other) => other === documentId));
     assert.equal((await ctx.rows('SELECT COUNT(*) AS total FROM documents'))[0].total, 1);
+    const [listed] = (await ctx.api(ctx.tara, 'GET', '/api/files')).body.files;
+    assert.deepEqual([listed.ownerId, listed.documentId], [ctx.ada, documentId]);
 
     const forStudent = (await ctx.call(ctx.ada, 'GET', `/${documentId}`)).body;
     assert.equal(forStudent.title, 'My essay');

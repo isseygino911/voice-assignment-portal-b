@@ -1,7 +1,8 @@
 import { promisify } from 'node:util';
-import { inflateRaw } from 'node:zlib';
+import { crc32, deflateRawSync, inflateRaw } from 'node:zlib';
 import { HttpError } from './http.js';
 
+const CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const inflate = promisify(inflateRaw);
 const MAX_PART_BYTES = 50 * 1024 * 1024; // a small file can unpack to something huge
 
@@ -36,6 +37,45 @@ const openDocx = (buffer) => {
     }
   };
   return { read, names: [...parts.keys()] };
+};
+
+// The other way round: { name: text } to a .docx.
+const packDocx = (parts) => {
+  const files = [];
+  const index = [];
+  let at = 0;
+  for (const [name, text] of Object.entries(parts)) {
+    const [path, content] = [Buffer.from(name), Buffer.from(text)];
+    const bytes = deflateRawSync(content);
+    // Both headers hold the same fields, the one in the index 2 bytes later.
+    const describe = (header, start) => {
+      header.writeUInt16LE(20, start); // zip version needed
+      header.writeUInt16LE(0x0800, start + 2); // names are UTF-8
+      header.writeUInt16LE(8, start + 4); // deflate
+      header.writeUInt16LE(0x21, start + 8); // 1 January 1980, the earliest date there is
+      header.writeUInt32LE(crc32(content), start + 10);
+      header.writeUInt32LE(bytes.length, start + 14);
+      header.writeUInt32LE(content.length, start + 18);
+      header.writeUInt16LE(path.length, start + 22);
+      return header;
+    };
+    const local = describe(Buffer.alloc(30), 4);
+    local.writeUInt32LE(0x04034b50, 0);
+    const entry = describe(Buffer.alloc(46), 6);
+    entry.writeUInt32LE(0x02014b50, 0);
+    entry.writeUInt16LE(20, 4);
+    entry.writeUInt32LE(at, 42);
+    files.push(local, path, bytes);
+    index.push(entry, path);
+    at += local.length + path.length + bytes.length;
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(index.length / 2, 8);
+  end.writeUInt16LE(index.length / 2, 10);
+  end.writeUInt32LE(Buffer.concat(index).length, 12);
+  end.writeUInt32LE(at, 16);
+  return Buffer.concat([...files, ...index, end]);
 };
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
@@ -74,4 +114,4 @@ const parseXml = (xml) => {
 const child = (node, name) => node?.children.find((item) => item.name === name);
 const childrenOf = (node, name) => node?.children.filter((item) => item.name === name) ?? [];
 
-export { broken, openDocx, parseXml, child, childrenOf };
+export { CONTENT_TYPE, broken, openDocx, packDocx, parseXml, child, childrenOf };

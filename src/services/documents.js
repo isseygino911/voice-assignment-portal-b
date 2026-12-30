@@ -11,21 +11,28 @@ import { HttpError } from '../lib/http.js';
 import { mayOpen, ownersFor } from './access.js';
 import { record } from './activity.js';
 import * as live from './live.js';
+import { writeWordFile } from './wordExport.js';
 
 const SNAPSHOT_EVERY = 200;
 
-// Newest change first.
+// Newest change first, with who else changed something in it.
 // shortcut: reads every document to count its suggestions, keep a count in the table if the list ever gets slow
 const listDocuments = async (viewer) => {
   const [condition, values] = ownersFor(viewer, 'd.created_by');
   const [rows] = await pool.query(
-    `SELECT d.id, d.title, d.content, u.name AS owner, COALESCE(s.created_at, d.created_at) AS updatedAt
+    `SELECT d.id, d.title, d.content, d.created_by AS ownerId, u.name AS owner, COALESCE(s.created_at, d.created_at) AS updatedAt
      FROM documents d JOIN users u ON u.id = d.created_by LEFT JOIN document_steps s ON s.document_id = d.id AND s.version = d.version
      WHERE ${condition}`,
     values,
   );
+  const [edits] = await pool.query(
+    `SELECT DISTINCT s.document_id AS documentId, u.id, u.name FROM document_steps s
+     JOIN documents d ON d.id = s.document_id JOIN users u ON u.id = s.user_id WHERE u.id <> d.created_by AND ${condition} ORDER BY u.name, u.id`,
+    values,
+  );
+  const editors = Map.groupBy(edits, ({ documentId }) => documentId);
   return rows
-    .map(({ content, ...row }) => ({ ...row, suggestions: listSuggestions(schema.nodeFromJSON(content)).length }))
+    .map(({ content, ...row }) => ({ ...row, editors: (editors.get(row.id) ?? []).map(({ id, name }) => ({ id, name })), suggestions: listSuggestions(schema.nodeFromJSON(content)).length }))
     .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id);
 };
 
@@ -338,6 +345,12 @@ const cleanCopies = async (id, viewer) => {
   return { suggested: isPending ? diffVersions(suggestedCopy(latest), []) : null, current: diffVersions(cleanCopy(latest), []), copies };
 };
 
+// A Word file of what Clean review opens on: the text with undecided suggestions for teachers and admins, without for students.
+const exportWord = async (id, viewer) => {
+  const doc = schema.nodeFromJSON((await findDocument(pool, id)).content);
+  return writeWordFile(viewer.role === 'student' ? cleanCopy(doc) : suggestedCopy(doc));
+};
+
 const copy = async (id, version, userId) => {
   const { title, createdBy } = await findDocument(pool, id);
   const content = (await documentAt(pool, id, version)).toJSON();
@@ -351,4 +364,4 @@ const copy = async (id, version, userId) => {
   });
 };
 
-export { listDocuments, insertDocument, createDocument, ownerFor, getDocument, stepsSince, appendSteps, resolve, suggestionRecords, listVersions, diff, nameVersion, restore, copy, cleanCopies };
+export { listDocuments, insertDocument, createDocument, ownerFor, getDocument, stepsSince, appendSteps, resolve, suggestionRecords, listVersions, diff, nameVersion, restore, copy, cleanCopies, exportWord };

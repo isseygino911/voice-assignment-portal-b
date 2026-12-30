@@ -101,7 +101,12 @@ Brought forward from slices 4 and 6 at the user's request.
 - A document can carry its own styles (`doc.attrs.theme`), taken from Word's: font, size, colour, spacing, alignment, a line under it. Text holds only what differs.
 - New formats: font, size, text colour, highlight, strikethrough, super- and subscript, alignment, line and paragraph spacing, first-line indent. All can be suggested except spacing and first-line indent, which only come from Word.
 - **Not kept:** pictures, table layout (the text is kept), footnotes, headers and footers, comments, equations, link addresses, page size and margins, numbering styles such as a) or i., and text set to *not* bold inside a bold heading. The editor lists the ones it can count. Tracked changes come in as accepted.
-- Still to do from slice 6: the exact view beside the copy, and saving back to Word.
+- Still to do from slice 6: the exact view beside the copy.
+
+## Export, tables and search (2026-12-30)
+- **Export** (editor and Word files table) downloads the latest saved text as `.docx`, after a popup that names the view. It is what Clean review opens on: students get only accepted changes, teachers and admins also get undecided suggestions applied. It has the import's limits, and is logged. `server/src/services/wordExport.js`, no new package.
+- Documents and Word files are tables that sort by every column.
+- **Search** on the main page matches title, person (owner or anyone who edited) and file size, never the text inside. Results are grouped as People (teachers and admins only), Documents and Word files.
 
 ## Redesign (2026-12-30)
 - Every page follows the AI Studio example's layout and values, in our own CSS (no Tailwind). Left out until they work: assignment status, due dates and grades (slice 3), comments, links, images and tables (slice 4), and the demo account buttons.

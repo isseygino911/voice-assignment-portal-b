@@ -1,5 +1,6 @@
 import { pool, withTransaction } from '../db.js';
 import { HttpError } from '../lib/http.js';
+import { ownersFor } from './access.js';
 import { record } from './activity.js';
 import * as live from './live.js';
 
@@ -15,6 +16,13 @@ const list = async () => {
     emailVerified: Boolean(person.emailVerified),
     teacherIds: links.filter(({ studentId }) => studentId === person.id).map(({ teacherId }) => teacherId),
   }));
+};
+
+// Whose work this person may open, for the search on the main page.
+const listVisible = async (viewer) => {
+  const [condition, values] = ownersFor(viewer, 'users.id');
+  const [people] = await pool.query(`SELECT id, name, role FROM users WHERE ${condition} ORDER BY name, id`, values);
+  return people;
 };
 
 const lockUser = async (connection, id) => {
@@ -60,4 +68,4 @@ const setTeachers = async (id, teacherIds, adminId) => {
   await Promise.all([...removed].map(live.recheck));
 };
 
-export { list, approve, setTeachers };
+export { list, listVisible, approve, setTeachers };

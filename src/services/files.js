@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { pool, withTransaction } from '../db.js';
+import { CONTENT_TYPE } from '../lib/docx.js';
 import { HttpError } from '../lib/http.js';
 import { mayOpen, ownersFor } from './access.js';
 import { record } from './activity.js';
@@ -7,12 +8,10 @@ import { insertDocument } from './documents.js';
 import * as storage from './storage.js';
 import { readWordFile } from './wordImport.js';
 
-const CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-
 const list = async (viewer) => {
   const [condition, values] = ownersFor(viewer, 'f.owner_id');
   const [files] = await pool.query(
-    `SELECT f.id, f.name, f.size, f.uploaded_at AS uploadedAt, u.name AS owner
+    `SELECT f.id, f.name, f.size, f.uploaded_at AS uploadedAt, f.document_id AS documentId, f.owner_id AS ownerId, u.name AS owner
      FROM files f JOIN users u ON u.id = f.owner_id WHERE f.uploaded_at IS NOT NULL AND ${condition} ORDER BY f.id DESC`,
     values,
   );

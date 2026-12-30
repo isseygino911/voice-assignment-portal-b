@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import { packDocx } from '../src/lib/docx.js';
 import { readWordFile } from '../src/services/wordImport.js';
-import { wordFile, zip } from './wordFile.js';
+import { wordFile } from './wordFile.js';
 
 const STYLES = `
   <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="200"/></w:pPr></w:pPrDefault></w:docDefaults>
@@ -98,7 +99,7 @@ describe('reading a Word file', () => {
 
   for (const [label, buffer] of [
     ['not a zip', Buffer.from('hello')],
-    ['a zip that is not Word', zip({ 'a.txt': 'hello' })],
+    ['a zip that is not Word', packDocx({ 'a.txt': 'hello' })],
     ['a cut-off file', wordFile(p(r('x'))).subarray(0, -40)],
     ['broken XML', wordFile('<w:p><w:r></w:p>')],
   ]) {

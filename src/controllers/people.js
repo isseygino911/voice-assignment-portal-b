@@ -4,6 +4,8 @@ import * as people from '../services/people.js';
 
 const list = async (req, res) => res.json({ people: await people.list() });
 
+const listVisible = async (req, res) => res.json({ people: await people.listVisible(req.user) });
+
 const approve = async (req, res) => {
   await people.approve(whole(req.params.id, 'person'), req.user.id);
   res.sendStatus(204);
@@ -16,4 +18,4 @@ const setTeachers = async (req, res) => {
   res.sendStatus(204);
 };
 
-export { list, approve, setTeachers };
+export { list, listVisible, approve, setTeachers };

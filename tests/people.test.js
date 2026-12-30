@@ -136,6 +136,15 @@ describe('who can open a document', () => {
     assert.ok(body.every((item) => item.updatedAt && !('content' in item)));
   });
 
+  test('the list names the owner, and once each everyone else who changed the document', async () => {
+    const id = await ctx.makeDoc('Hello world');
+    await ctx.edit(ctx.ada, id, (tr) => tr.insertText('Oh. ', 1));
+    for (const user of [ctx.tara, ctx.alex, ctx.tara]) await ctx.suggest(user, id, (tr) => tr.insertText('!', 1));
+    const [listed] = (await ctx.call(ctx.ada, 'GET', '')).body;
+    assert.equal(listed.ownerId, ctx.ada);
+    assert.deepEqual(listed.editors, [{ id: ctx.alex, name: 'alex' }, { id: ctx.tara, name: 'tara' }]);
+  });
+
   test('a teacher loses access as soon as they are unassigned', async () => {
     const id = await ctx.makeDoc('Hello world');
     assert.equal(await statusOf(ctx.tara, 'GET', `/${id}`), 200);
@@ -171,5 +180,22 @@ describe('who can open a document', () => {
     const id = await ctx.makeDoc('Hello world');
     const { body } = await ctx.call(ctx.ada, 'GET', `/${id}`);
     assert.deepEqual(body.people.map((person) => person.id).sort((a, b) => a - b), [ctx.ada, ctx.tara, ctx.alex]);
+  });
+});
+
+describe('people to search for', () => {
+  const visible = (user) => ctx.api(user, 'GET', '/api/people/visible');
+
+  test('admins get everyone and teachers themselves and their students, without emails', async () => {
+    const ada = { id: ctx.ada, name: 'ada', role: 'student' };
+    const tara = { id: ctx.tara, name: 'tara', role: 'teacher' };
+    assert.deepEqual((await visible(ctx.alex)).body, {
+      people: [ada, { id: ctx.alex, name: 'alex', role: 'admin' }, { id: ctx.ben, name: 'ben', role: 'student' }, { id: ctx.pending, name: 'pat', role: 'student' }, tara],
+    });
+    assert.deepEqual((await visible(ctx.tara)).body, { people: [ada, tara] });
+  });
+
+  test('students get 403', async () => {
+    assert.equal((await visible(ctx.ada)).status, 403);
   });
 });

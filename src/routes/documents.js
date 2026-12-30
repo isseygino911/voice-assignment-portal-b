@@ -14,6 +14,7 @@ const createDocumentsRouter = () => {
   router.post('/:id/resolve', controller.resolve);
   router.get('/:id/suggestions', controller.suggestions);
   router.get('/:id/clean-copies', controller.cleanCopies);
+  router.post('/:id/export', controller.exportWord);
   router.get('/:id/history', controller.history);
   router.get('/:id/history/diff', controller.diff);
   router.put('/:id/history/:version/name', controller.nameVersion);

@@ -1,3 +1,4 @@
+import { CONTENT_TYPE } from '../lib/docx.js';
 import { HttpError } from '../lib/http.js';
 import { SESSION_COOKIE, readCookie } from '../lib/session.js';
 import { whole } from '../lib/validate.js';
@@ -111,8 +112,14 @@ const cleanCopies = async (req, res) => {
   res.json(copies);
 };
 
+const exportWord = async (req, res) => {
+  const file = await documents.exportWord(docId(req), req.user);
+  await logView(req, 'document.exported');
+  res.type(CONTENT_TYPE).send(file);
+};
+
 const copy = async (req, res) => {
   res.status(201).json(await documents.copy(docId(req), whole(req.params.version, 'version'), req.user.id));
 };
 
-export { checkAccess, list, create, get, liveStream as live, cursor, steps, append, resolve, suggestions, history, diff, nameVersion, restore, copy, cleanCopies };
+export { checkAccess, list, create, get, liveStream as live, cursor, steps, append, resolve, suggestions, history, diff, nameVersion, restore, copy, cleanCopies, exportWord };
